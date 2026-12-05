@@ -25,8 +25,9 @@ type principalCtxKey struct{}
 
 // Principal identifies the authenticated caller of a gRPC request.
 type Principal struct {
-	IsAdmin bool
-	TokenID string
+	IsAdmin   bool
+	TokenID   string
+	TokenHash string
 }
 
 func contextWithPrincipal(ctx context.Context, p Principal) context.Context {
@@ -36,17 +37,6 @@ func contextWithPrincipal(ctx context.Context, p Principal) context.Context {
 func principalFromContext(ctx context.Context) (Principal, bool) {
 	p, ok := ctx.Value(principalCtxKey{}).(Principal)
 	return p, ok
-}
-
-func requireAdmin(ctx context.Context) error {
-	p, ok := principalFromContext(ctx)
-	if !ok {
-		return status.Error(codes.Unauthenticated, "missing authentication principal")
-	}
-	if !p.IsAdmin {
-		return status.Error(codes.PermissionDenied, "admin token required")
-	}
-	return nil
 }
 
 func hashTokenHex(raw string) string {
@@ -223,7 +213,7 @@ func (tb *tokenBucket) Wait(ctx context.Context, n int) error {
 
 type tokenEntry struct {
 	policy        *parsedTokenPolicy
-	limiter       *tokenBucket
+	limiter       atomic.Pointer[tokenBucket]
 	rxBytes       atomic.Uint64
 	txBytes       atomic.Uint64
 	activeStreams atomic.Int64
@@ -231,11 +221,13 @@ type tokenEntry struct {
 }
 
 type activeTunnelStream struct {
-	id      uint64
-	tokenID string
-	addr    netip.Addr
-	port    uint16
-	cancel  context.CancelFunc
+	id         uint64
+	tokenID    string
+	tokenHash  string
+	addr       netip.Addr
+	port       uint16
+	authorized bool
+	cancel     context.CancelFunc
 }
 
 // TokenPolicyStore manages scoped data-plane tokens, per-token quotas, active stream revocation,
@@ -256,11 +248,13 @@ func newTokenPolicyStore(maxGlobal, reservedGlobal int) *TokenPolicyStore {
 		maxGlobal = defaultMaxConcurrentStreams
 	}
 	if reservedGlobal < 0 {
-		if maxGlobal >= 32 {
+		if maxGlobal >= 4 {
 			reservedGlobal = maxGlobal / 4
 			if reservedGlobal > 64 {
 				reservedGlobal = 64
 			}
+		} else if maxGlobal >= 2 {
+			reservedGlobal = 1
 		} else {
 			reservedGlobal = 0
 		}
@@ -282,15 +276,22 @@ func (s *TokenPolicyStore) LookupByRawToken(raw string) (Principal, bool) {
 	h := hashTokenHex(raw)
 	s.mu.RLock()
 	entry, ok := s.byHash[h]
+	var tokenID, tokenHash string
+	if ok && entry.policy != nil {
+		tokenID = entry.policy.tokenID
+		tokenHash = entry.policy.tokenHash
+	} else {
+		ok = false
+	}
 	s.mu.RUnlock()
 	if !ok {
 		return Principal{}, false
 	}
-	return Principal{IsAdmin: false, TokenID: entry.policy.tokenID}, true
+	return Principal{IsAdmin: false, TokenID: tokenID, TokenHash: tokenHash}, true
 }
 
 // Sync replaces the full set of scoped token policies atomically and cancels any active streams
-// whose token was removed or whose target is no longer allowed by the updated policy.
+// whose token was removed, rotated, or whose target is no longer allowed by the updated policy.
 func (s *TokenPolicyStore) Sync(in []*pb.TokenPolicy) (uint32, uint32, error) {
 	parsed := make([]*parsedTokenPolicy, 0, len(in))
 	seenID := make(map[string]struct{}, len(in))
@@ -320,7 +321,7 @@ func (s *TokenPolicyStore) Sync(in []*pb.TokenPolicy) (uint32, uint32, error) {
 			entry = &tokenEntry{}
 		}
 		if entry.policy == nil || entry.policy.maxBps != pol.maxBps {
-			entry.limiter = newTokenBucket(pol.maxBps)
+			entry.limiter.Store(newTokenBucket(pol.maxBps))
 		}
 		entry.policy = pol
 		newByID[pol.tokenID] = entry
@@ -335,7 +336,10 @@ func (s *TokenPolicyStore) Sync(in []*pb.TokenPolicy) (uint32, uint32, error) {
 			continue
 		}
 		entry, ok := s.byID[st.tokenID]
-		if !ok || !entry.policy.allowTunnel || !entry.policy.allowsTarget(st.addr, st.port) {
+		if !ok || entry.policy == nil ||
+			st.tokenHash != entry.policy.tokenHash ||
+			!entry.policy.allowTunnel ||
+			(st.authorized && !entry.policy.allowsTarget(st.addr, st.port)) {
 			toCancel = append(toCancel, st.cancel)
 		}
 	}
@@ -348,7 +352,8 @@ func (s *TokenPolicyStore) Sync(in []*pb.TokenPolicy) (uint32, uint32, error) {
 	return count, uint32(len(toCancel)), nil
 }
 
-// Upsert adds or updates a single scoped token policy and cancels streams that are no longer allowed.
+// Upsert adds or updates a single scoped token policy and cancels streams that are no longer allowed
+// or were opened with a rotated token hash.
 func (s *TokenPolicyStore) Upsert(in *pb.TokenPolicy) (uint32, error) {
 	pol, err := parseTokenPolicy(in)
 	if err != nil {
@@ -369,7 +374,7 @@ func (s *TokenPolicyStore) Upsert(in *pb.TokenPolicy) (uint32, error) {
 		s.byID[pol.tokenID] = entry
 	}
 	if entry.policy == nil || entry.policy.maxBps != pol.maxBps {
-		entry.limiter = newTokenBucket(pol.maxBps)
+		entry.limiter.Store(newTokenBucket(pol.maxBps))
 	}
 	entry.policy = pol
 	s.byHash[pol.tokenHash] = entry
@@ -379,7 +384,9 @@ func (s *TokenPolicyStore) Upsert(in *pb.TokenPolicy) (uint32, error) {
 		if st.tokenID != pol.tokenID {
 			continue
 		}
-		if !pol.allowTunnel || !pol.allowsTarget(st.addr, st.port) {
+		if st.tokenHash != pol.tokenHash ||
+			!pol.allowTunnel ||
+			(st.authorized && !pol.allowsTarget(st.addr, st.port)) {
 			toCancel = append(toCancel, st.cancel)
 		}
 	}
@@ -429,10 +436,18 @@ func parseLiteralTarget(host string, port uint32) (netip.Addr, uint16, error) {
 	return addr.Unmap(), uint16(port), nil
 }
 
-// AuthorizePing enforces PingTarget permissions and IP/port allowlists for non-admin tokens.
-func (s *TokenPolicyStore) AuthorizePing(p Principal, host string, port uint32) error {
+// AuthorizePing enforces PingTarget permissions and IP/port allowlists for non-admin tokens,
+// returning the normalized host string to dial.
+func (s *TokenPolicyStore) AuthorizePing(p Principal, host string, port uint32) (string, error) {
 	if p.IsAdmin {
-		return nil
+		trimmed := strings.TrimSpace(host)
+		if trimmed == "" {
+			return "", status.Error(codes.InvalidArgument, "target_host is required")
+		}
+		if port == 0 || port > 65535 {
+			return "", status.Error(codes.InvalidArgument, "target_port must be between 1 and 65535")
+		}
+		return trimmed, nil
 	}
 	s.mu.RLock()
 	entry, ok := s.byID[p.TokenID]
@@ -442,28 +457,34 @@ func (s *TokenPolicyStore) AuthorizePing(p Principal, host string, port uint32) 
 	}
 	s.mu.RUnlock()
 	if !ok || pol == nil {
-		return status.Error(codes.Unauthenticated, "token revoked")
+		return "", status.Error(codes.Unauthenticated, "token revoked")
+	}
+	if p.TokenHash != "" && pol.tokenHash != p.TokenHash {
+		return "", status.Error(codes.Unauthenticated, "token rotated")
 	}
 	if !pol.allowPing {
 		entry.deniedDials.Add(1)
-		return status.Error(codes.PermissionDenied, "ping is not permitted for this token")
+		return "", status.Error(codes.PermissionDenied, "ping is not permitted for this token")
 	}
 	addr, p16, err := parseLiteralTarget(host, port)
 	if err != nil {
 		entry.deniedDials.Add(1)
-		return err
+		return "", err
 	}
 	if !pol.allowsTarget(addr, p16) {
 		entry.deniedDials.Add(1)
-		return status.Errorf(codes.PermissionDenied, "target %s:%d is not permitted by token policy", addr, p16)
+		return "", status.Errorf(codes.PermissionDenied, "target %s:%d is not permitted by token policy", addr, p16)
 	}
-	return nil
+	return addr.String(), nil
 }
 
 type tunnelLease struct {
 	store       *TokenPolicyStore
 	streamID    uint64
+	tokenID     string
+	tokenHash   string
 	entry       *tokenEntry
+	isAdmin     bool
 	nonReserved bool
 	released    atomic.Bool
 }
@@ -481,14 +502,18 @@ func (l *tunnelLease) RecordTx(n int) {
 }
 
 func (l *tunnelLease) WaitBandwidth(ctx context.Context, n int) error {
-	if l == nil || l.entry == nil || l.entry.limiter == nil {
+	if l == nil || l.entry == nil {
 		return nil
 	}
-	return l.entry.limiter.Wait(ctx, n)
+	tb := l.entry.limiter.Load()
+	if tb == nil {
+		return nil
+	}
+	return tb.Wait(ctx, n)
 }
 
 func (l *tunnelLease) Release() {
-	if l == nil || !l.released.CompareAndSwap(false, true) {
+	if l == nil || l.store == nil || !l.released.CompareAndSwap(false, true) {
 		return
 	}
 	l.store.mu.Lock()
@@ -502,23 +527,11 @@ func (l *tunnelLease) Release() {
 	l.store.mu.Unlock()
 }
 
-// AcquireTunnel validates permissions, IP/port allowlists, reserved headroom, and per-token stream
-// caps, registering the stream for instant cancellation if the token policy changes or is deleted.
-func (s *TokenPolicyStore) AcquireTunnel(p Principal, host string, port uint32, cancel context.CancelFunc) (*tunnelLease, error) {
+// ReserveTunnel enforces tunnel permissions, reserved-pool headroom, and per-token stream caps
+// BEFORE a global stream slot is acquired or the initial TunnelHeader frame is read.
+func (s *TokenPolicyStore) ReserveTunnel(p Principal, cancel context.CancelFunc) (*tunnelLease, error) {
 	if p.IsAdmin {
-		s.mu.Lock()
-		s.nextStreamID++
-		id := s.nextStreamID
-		addr, _ := netip.ParseAddr(strings.TrimSpace(host))
-		s.active[id] = &activeTunnelStream{
-			id:      id,
-			tokenID: "admin",
-			addr:    addr,
-			port:    uint16(port),
-			cancel:  cancel,
-		}
-		s.mu.Unlock()
-		return &tunnelLease{store: s, streamID: id}, nil
+		return &tunnelLease{isAdmin: true}, nil
 	}
 
 	s.mu.Lock()
@@ -529,18 +542,12 @@ func (s *TokenPolicyStore) AcquireTunnel(p Principal, host string, port uint32, 
 		return nil, status.Error(codes.Unauthenticated, "token revoked")
 	}
 	pol := entry.policy
+	if p.TokenHash != "" && pol.tokenHash != p.TokenHash {
+		return nil, status.Error(codes.Unauthenticated, "token rotated")
+	}
 	if !pol.allowTunnel {
 		entry.deniedDials.Add(1)
 		return nil, status.Error(codes.PermissionDenied, "tunnel is not permitted for this token")
-	}
-	addr, p16, err := parseLiteralTarget(host, port)
-	if err != nil {
-		entry.deniedDials.Add(1)
-		return nil, err
-	}
-	if !pol.allowsTarget(addr, p16) {
-		entry.deniedDials.Add(1)
-		return nil, status.Errorf(codes.PermissionDenied, "target %s:%d is not permitted by token policy", addr, p16)
 	}
 
 	if !pol.isReservedPool {
@@ -560,11 +567,10 @@ func (s *TokenPolicyStore) AcquireTunnel(p Principal, host string, port uint32, 
 	s.nextStreamID++
 	id := s.nextStreamID
 	s.active[id] = &activeTunnelStream{
-		id:      id,
-		tokenID: pol.tokenID,
-		addr:    addr,
-		port:    p16,
-		cancel:  cancel,
+		id:        id,
+		tokenID:   pol.tokenID,
+		tokenHash: pol.tokenHash,
+		cancel:    cancel,
 	}
 	entry.activeStreams.Add(1)
 	nonReserved := !pol.isReservedPool
@@ -574,9 +580,73 @@ func (s *TokenPolicyStore) AcquireTunnel(p Principal, host string, port uint32, 
 	return &tunnelLease{
 		store:       s,
 		streamID:    id,
+		tokenID:     pol.tokenID,
+		tokenHash:   pol.tokenHash,
 		entry:       entry,
 		nonReserved: nonReserved,
 	}, nil
+}
+
+// AuthorizeTarget validates the requested target host/port against the token's live policy,
+// binds the parsed destination to the active stream for live policy revocation, and returns
+// the canonical host string to dial.
+func (l *tunnelLease) AuthorizeTarget(host string, port uint32) (string, error) {
+	if l == nil || l.isAdmin {
+		trimmed := strings.TrimSpace(host)
+		if trimmed == "" {
+			return "", status.Error(codes.InvalidArgument, "target_host is required")
+		}
+		if port == 0 || port > 65535 {
+			return "", status.Error(codes.InvalidArgument, "target_port must be between 1 and 65535")
+		}
+		return trimmed, nil
+	}
+
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+
+	entry, ok := l.store.byID[l.tokenID]
+	if !ok || entry.policy == nil {
+		return "", status.Error(codes.Unauthenticated, "token revoked")
+	}
+	pol := entry.policy
+	if pol.tokenHash != l.tokenHash {
+		return "", status.Error(codes.Unauthenticated, "token rotated")
+	}
+	if !pol.allowTunnel {
+		entry.deniedDials.Add(1)
+		return "", status.Error(codes.PermissionDenied, "tunnel is not permitted for this token")
+	}
+
+	addr, p16, err := parseLiteralTarget(host, port)
+	if err != nil {
+		entry.deniedDials.Add(1)
+		return "", err
+	}
+	if !pol.allowsTarget(addr, p16) {
+		entry.deniedDials.Add(1)
+		return "", status.Errorf(codes.PermissionDenied, "target %s:%d is not permitted by token policy", addr, p16)
+	}
+
+	if st, exists := l.store.active[l.streamID]; exists {
+		st.addr = addr
+		st.port = p16
+		st.authorized = true
+	}
+	return addr.String(), nil
+}
+
+// AcquireTunnel reserves and authorizes a tunnel stream in a single call.
+func (s *TokenPolicyStore) AcquireTunnel(p Principal, host string, port uint32, cancel context.CancelFunc) (*tunnelLease, error) {
+	lease, err := s.ReserveTunnel(p, cancel)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := lease.AuthorizeTarget(host, port); err != nil {
+		lease.Release()
+		return nil, err
+	}
+	return lease, nil
 }
 
 // SnapshotStats returns deterministic per-token runtime counters for GetStats.

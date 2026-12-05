@@ -8,7 +8,8 @@ It enables microservices to dynamically reach devices inside isolated edge subne
 
 ## Features
 
-- **Dynamic L3 Streaming**: Tunnel any TCP or UDP connection (SSH, HTTP, Modbus, VNC) through WireGuard using bidirectional gRPC streams (`TunnelStream`).
+- **Dynamic L3 Streaming**: Tunnel any TCP or UDP connection (SSH, HTTP, Modbus, VNC) through WireGuard using bidirectional gRPC streams (`TunnelStream`), with outbound sockets pinned strictly to the WireGuard interface (`SO_BINDTODEVICE`).
+- **Multi-Token Scoped Policies**: Separate the control-plane admin token (`WIRERELAY_AUTH_TOKEN`) from dynamically managed scoped data-plane tokens (`SyncTokenPolicies`, `UpsertTokenPolicy`, `DeleteTokenPolicy`) with CIDR allowlists, denied ports, per-token stream caps, reserved stream headroom, byte-rate limiting, and instant stream revocation on policy change or token rotation.
 - **Kernel-Level Health Checks**: Queries Linux kernel WireGuard netlink metrics to report per-peer handshake staleness via gRPC and REST APIs.
 - **Zero-File Startup Config Pass**: Supply WireGuard `.conf` payloads over an authenticated gRPC `Configure` RPC or `stdin` pipe (`WIRERELAY_CONF_STDIN=true`) with zero host bind mounts and zero environment variable secret exposure.
 - **Automatic Tmpfs Shredding**: Temporary runtime `.conf` files written to `/run/wireguard/` are overwritten with zeros and deleted immediately after `wg-quick up`, leaving no plaintext private keys on disk inside or outside the container.
@@ -25,7 +26,7 @@ It enables microservices to dynamically reach devices inside isolated edge subne
 | `WIRERELAY_IFACE` | `wg0` | Target WireGuard interface to configure, monitor, and route over. |
 | `WIRERELAY_GRPC_PORT` | `9000` | Port for the gRPC Tunnel Relay & Control API. |
 | `WIRERELAY_HTTP_PORT` | `8080` | Port for the REST Health Check JSON API. |
-| `WIRERELAY_AUTH_TOKEN` | `""` | Bearer token enforced on all gRPC calls (`authorization: Bearer <token>` or `x-wirerelay-token`). **Required** to use the gRPC `Configure` RPC. |
+| `WIRERELAY_AUTH_TOKEN` | `""` | Admin bearer token enforced on all gRPC calls (`authorization: Bearer <token>` or `x-wirerelay-token`). **Required** to use `Configure` and the token policy RPCs (`SyncTokenPolicies`, `UpsertTokenPolicy`, `DeleteTokenPolicy`). |
 | `WIRERELAY_WAIT_FOR_CONFIG` | `false` | When `true` or `1`, boots cleanly without a boot-time file/env config and waits for the authenticated gRPC `Configure` RPC. |
 | `WIRERELAY_ALLOW_RECONFIGURE` | `false` | By default, `Configure` is startup-only (locked after first successful apply). Set `true` to allow live reconfiguration via gRPC without recreating the container. |
 | `WIRERELAY_CONF_STDIN` | `false` | When `true` or `1`, reads the WireGuard `.conf` payload from `stdin` on startup, applies it, and immediately shreds the temporary file. |
@@ -150,7 +151,7 @@ package wirerelay.v1;
 option go_package = "wirerelay/v1;wirerelayv1";
 
 service WireRelayService {
-  // GetHealth returns current WireGuard interface health and handshake metrics.
+  // GetHealth returns current WireGuard interface health and handshake metrics (admin token only).
   rpc GetHealth (HealthRequest) returns (HealthResponse);
 
   // PingTarget executes a TCP reachability probe to a target host inside the site network.
@@ -159,11 +160,65 @@ service WireRelayService {
   // TunnelStream establishes a full-duplex, bidirectional byte stream to a target host over WireGuard.
   rpc TunnelStream (stream TunnelFrame) returns (stream TunnelFrame);
 
-  // Configure pushes a WireGuard configuration over authenticated gRPC at startup.
+  // Configure pushes a WireGuard configuration over authenticated gRPC at startup (admin token only).
   rpc Configure (ConfigureRequest) returns (ConfigureResponse);
 
-  // GetStats returns WireGuard traffic counters and relay stream runtime statistics.
+  // GetStats returns WireGuard traffic counters and relay stream runtime statistics (admin token only).
   rpc GetStats (StatsRequest) returns (StatsResponse);
+
+  // SyncTokenPolicies replaces the active set of scoped data-plane token policies atomically (admin token only).
+  rpc SyncTokenPolicies (SyncTokenPoliciesRequest) returns (SyncTokenPoliciesResponse);
+
+  // UpsertTokenPolicy adds or updates a single scoped token policy without restarting WireRelay (admin token only).
+  rpc UpsertTokenPolicy (UpsertTokenPolicyRequest) returns (UpsertTokenPolicyResponse);
+
+  // DeleteTokenPolicy revokes a scoped token policy and immediately terminates its active streams (admin token only).
+  rpc DeleteTokenPolicy (DeleteTokenPolicyRequest) returns (DeleteTokenPolicyResponse);
+}
+
+message TokenPolicy {
+  string token_id = 1;                // Stable ID (e.g. "site-data" or portal UUID)
+  string token_hash = 2;              // Lowercase hex SHA-256 of the raw bearer token
+  repeated string allowed_cidrs = 3;  // Literal IP/CIDR allowlist (required for scoped tokens)
+  repeated uint32 denied_ports = 4;   // Blocked destination ports (e.g. 80, 8291)
+  uint32 max_concurrent_streams = 5;  // Per-token stream cap (0 uses default: 16)
+  uint64 max_bps = 6;                 // Optional per-token bandwidth cap in bytes/sec (0 = unlimited)
+  bool allow_ping = 7;                // Allow PingTarget RPC
+  bool allow_tunnel = 8;              // Allow TunnelStream RPC
+  bool is_reserved_pool = 9;          // True for site operator token (can use reserved stream headroom)
+}
+
+message SyncTokenPoliciesRequest {
+  repeated TokenPolicy policies = 1;
+}
+
+message SyncTokenPoliciesResponse {
+  uint32 active_policies = 1;
+  uint32 streams_terminated = 2;
+}
+
+message UpsertTokenPolicyRequest {
+  TokenPolicy policy = 1;
+}
+
+message UpsertTokenPolicyResponse {
+  uint32 streams_terminated = 1;
+}
+
+message DeleteTokenPolicyRequest {
+  string token_id = 1;
+}
+
+message DeleteTokenPolicyResponse {
+  uint32 streams_terminated = 1;
+}
+
+message TokenTransferStats {
+  string token_id = 1;
+  uint64 rx_bytes = 2;
+  uint64 tx_bytes = 3;
+  uint32 active_streams = 4;
+  uint64 denied_dials_total = 5;
 }
 
 message StatsRequest {
@@ -188,6 +243,7 @@ message StatsResponse {
   repeated PeerTransferStats peers = 9;
   int64 timestamp = 10;
   string error_message = 11;
+  repeated TokenTransferStats token_stats = 12;
 }
 
 message ConfigureRequest {
@@ -307,8 +363,15 @@ message TunnelFrame {
 
 ### gRPC Endpoints
 
-- `rpc GetHealth (HealthRequest) returns (HealthResponse);`
-- `rpc GetStats (StatsRequest) returns (StatsResponse);`
+- **Control plane (admin token only):** `GetHealth`, `GetStats`, `Configure`, `SyncTokenPolicies`, `UpsertTokenPolicy`, `DeleteTokenPolicy`.
+- **Data plane (admin or scoped token):** `PingTarget`, `TunnelStream`.
+
+#### Multi-Token Security & `TunnelStream` Contract
+
+- `WIRERELAY_AUTH_TOKEN` acts as the admin token. When unset, token policy RPCs fail closed with `FailedPrecondition` (matching `Configure`).
+- Scoped tokens require literal IP targets (hostnames are rejected with `PermissionDenied`) and are enforced against `allowed_cidrs`, `denied_ports`, `max_concurrent_streams`, non-reserved stream pool headroom, and optional `max_bps` rate limiting.
+- Rotating a token's `token_hash` via `UpsertTokenPolicy` or `SyncTokenPolicies`, removing a target from `allowed_cidrs`, disabling `allow_tunnel`, or deleting the policy immediately terminates affected open streams.
+- **Error vs `TunnelAck` shape:** Auth, quota, header-timeout (`5s`), and policy rejections terminate `TunnelStream` with a gRPC status error (`Unauthenticated`, `PermissionDenied`, `ResourceExhausted`, `InvalidArgument`, `DeadlineExceeded`) without sending a `TunnelAck`. Once authorized, target dial failures send `TunnelAck{success: false, error_message: ...}` followed by `Unavailable`, allowing clients to distinguish relay/policy rejections from unreachable targets.
 
 ### REST Stats Endpoint
 

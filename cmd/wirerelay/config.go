@@ -213,7 +213,11 @@ func interfaceExists(iface string) bool {
 	if err := validateInterfaceName(iface); err != nil {
 		return false
 	}
-	return exec.Command("wg", "show", iface).Run() == nil
+	if exec.Command("wg", "show", iface).Run() == nil {
+		return true
+	}
+	_, err := net.InterfaceByName(iface)
+	return err == nil
 }
 
 type applyConfigFn func(ctx context.Context, iface, sanitizedConf string, replace bool) error

@@ -28,18 +28,20 @@ import (
 const (
 	defaultMaxConcurrentStreams = 256
 	defaultDNSResolveInterval   = 60 * time.Second
+	defaultHeaderTimeout        = 5 * time.Second
 )
 
 type server struct {
 	pb.UnimplementedWireRelayServiceServer
-	iface       string
-	shutdownCtx context.Context
-	streamSem   chan struct{}
-	cfgMgr      *configManager
-	stats       *relayStats
-	tokens      *TokenPolicyStore
-	authEnabled bool
-	transferFn  func(iface string) transferReport
+	iface         string
+	shutdownCtx   context.Context
+	streamSem     chan struct{}
+	cfgMgr        *configManager
+	stats         *relayStats
+	tokens        *TokenPolicyStore
+	authEnabled   bool
+	headerTimeout time.Duration
+	transferFn    func(iface string) transferReport
 }
 
 func newRelayServer(shutdownCtx context.Context, iface string, maxStreams int, cfgMgr *configManager) *server {
@@ -61,14 +63,15 @@ func newRelayServerWithPolicies(shutdownCtx context.Context, iface string, maxSt
 		tokens = newTokenPolicyStore(maxStreams, -1)
 	}
 	return &server{
-		iface:       iface,
-		shutdownCtx: shutdownCtx,
-		streamSem:   make(chan struct{}, maxStreams),
-		cfgMgr:      cfgMgr,
-		stats:       stats,
-		tokens:      tokens,
-		authEnabled: authEnabled,
-		transferFn:  inspectWireGuardTransfer,
+		iface:         iface,
+		shutdownCtx:   shutdownCtx,
+		streamSem:     make(chan struct{}, maxStreams),
+		cfgMgr:        cfgMgr,
+		stats:         stats,
+		tokens:        tokens,
+		authEnabled:   authEnabled,
+		headerTimeout: defaultHeaderTimeout,
+		transferFn:    inspectWireGuardTransfer,
 	}
 }
 
@@ -93,8 +96,12 @@ func (s *server) requireAdmin(ctx context.Context) error {
 	return nil
 }
 
+// activeDialControl pins outbound sockets to the WireGuard interface whenever the daemon
+// runs with a configManager (both boot-configured via WIREGUARD_CONF_STR/file/stdin and
+// gRPC-configured modes). When WireGuard is not yet up, SO_BINDTODEVICE fails closed
+// instead of falling back to eth0. Tests pass cfgMgr == nil to dial loopback targets.
 func (s *server) activeDialControl() func(network, address string, c syscall.RawConn) error {
-	if s.cfgMgr == nil || !s.cfgMgr.IsConfigured() {
+	if s.cfgMgr == nil {
 		return nil
 	}
 	iface := s.cfgMgr.ActiveInterface()
@@ -229,6 +236,9 @@ func (s *server) Configure(ctx context.Context, req *pb.ConfigureRequest) (*pb.C
 }
 
 func (s *server) SyncTokenPolicies(ctx context.Context, req *pb.SyncTokenPoliciesRequest) (*pb.SyncTokenPoliciesResponse, error) {
+	if !s.authEnabled {
+		return nil, status.Error(codes.FailedPrecondition, "WIRERELAY_AUTH_TOKEN must be set to manage token policies")
+	}
 	if err := s.requireAdmin(ctx); err != nil {
 		return nil, err
 	}
@@ -243,6 +253,9 @@ func (s *server) SyncTokenPolicies(ctx context.Context, req *pb.SyncTokenPolicie
 }
 
 func (s *server) UpsertTokenPolicy(ctx context.Context, req *pb.UpsertTokenPolicyRequest) (*pb.UpsertTokenPolicyResponse, error) {
+	if !s.authEnabled {
+		return nil, status.Error(codes.FailedPrecondition, "WIRERELAY_AUTH_TOKEN must be set to manage token policies")
+	}
 	if err := s.requireAdmin(ctx); err != nil {
 		return nil, err
 	}
@@ -256,6 +269,9 @@ func (s *server) UpsertTokenPolicy(ctx context.Context, req *pb.UpsertTokenPolic
 }
 
 func (s *server) DeleteTokenPolicy(ctx context.Context, req *pb.DeleteTokenPolicyRequest) (*pb.DeleteTokenPolicyResponse, error) {
+	if !s.authEnabled {
+		return nil, status.Error(codes.FailedPrecondition, "WIRERELAY_AUTH_TOKEN must be set to manage token policies")
+	}
 	if err := s.requireAdmin(ctx); err != nil {
 		return nil, err
 	}
@@ -340,7 +356,8 @@ func (s *server) PingTarget(ctx context.Context, req *pb.PingRequest) (*pb.PingR
 	if req.GetTargetHost() == "" {
 		return nil, status.Error(codes.InvalidArgument, "target_host is required")
 	}
-	if err := s.tokens.AuthorizePing(p, req.GetTargetHost(), req.GetTargetPort()); err != nil {
+	dialHost, err := s.tokens.AuthorizePing(p, req.GetTargetHost(), req.GetTargetPort())
+	if err != nil {
 		return nil, err
 	}
 
@@ -350,7 +367,7 @@ func (s *server) PingTarget(ctx context.Context, req *pb.PingRequest) (*pb.PingR
 	}
 
 	start := time.Now()
-	addr := net.JoinHostPort(req.GetTargetHost(), strconv.Itoa(int(req.GetTargetPort())))
+	addr := net.JoinHostPort(dialHost, strconv.Itoa(int(req.GetTargetPort())))
 
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -378,7 +395,28 @@ func (s *server) TunnelStream(stream pb.WireRelayService_TunnelStreamServer) err
 		return err
 	}
 
-	// Enforce concurrent tunnel limit (R4)
+	// Tie stream lifetime to both the RPC context and daemon shutdown context (R2, R11)
+	streamCtx, streamCancel := context.WithCancel(stream.Context())
+	defer streamCancel()
+
+	if s.shutdownCtx != nil {
+		stopShutdownWatch := context.AfterFunc(s.shutdownCtx, streamCancel)
+		defer stopShutdownWatch()
+	}
+
+	// Enforce per-token stream cap and non-reserved pool headroom BEFORE taking a global
+	// slot or waiting on the initial TunnelHeader, so a scoped token cannot starve admin
+	// or reserved-pool callers by opening headerless streams.
+	lease, err := s.tokens.ReserveTunnel(p, streamCancel)
+	if err != nil {
+		if status.Code(err) == codes.ResourceExhausted && s.stats != nil {
+			s.stats.IncStreamsRejected()
+		}
+		return err
+	}
+	defer lease.Release()
+
+	// Enforce global concurrent tunnel limit (R4)
 	select {
 	case s.streamSem <- struct{}{}:
 		if s.stats != nil {
@@ -397,9 +435,36 @@ func (s *server) TunnelStream(stream pb.WireRelayService_TunnelStreamServer) err
 		return status.Error(codes.ResourceExhausted, "maximum concurrent tunnel streams reached")
 	}
 
-	in, err := stream.Recv()
-	if err != nil {
-		return status.Errorf(codes.InvalidArgument, "failed to read initial frame: %v", err)
+	// Read the initial TunnelHeader with a bounded deadline so stalled clients cannot hold slots.
+	type firstFrameResult struct {
+		frame *pb.TunnelFrame
+		err   error
+	}
+	recvCh := make(chan firstFrameResult, 1)
+	go func() {
+		f, rerr := stream.Recv()
+		recvCh <- firstFrameResult{frame: f, err: rerr}
+	}()
+
+	headerTimeout := s.headerTimeout
+	if headerTimeout <= 0 {
+		headerTimeout = defaultHeaderTimeout
+	}
+	timer := time.NewTimer(headerTimeout)
+	var in *pb.TunnelFrame
+	select {
+	case res := <-recvCh:
+		timer.Stop()
+		if res.err != nil {
+			return status.Errorf(codes.InvalidArgument, "failed to read initial frame: %v", res.err)
+		}
+		in = res.frame
+	case <-timer.C:
+		streamCancel()
+		return status.Error(codes.DeadlineExceeded, "timed out waiting for initial TunnelHeader")
+	case <-streamCtx.Done():
+		timer.Stop()
+		return status.FromContextError(streamCtx.Err()).Err()
 	}
 
 	header := in.GetHeader()
@@ -410,29 +475,16 @@ func (s *server) TunnelStream(stream pb.WireRelayService_TunnelStreamServer) err
 		return status.Error(codes.InvalidArgument, "target_host and target_port are required")
 	}
 
-	targetAddr := net.JoinHostPort(header.GetTargetHost(), strconv.Itoa(int(header.GetTargetPort())))
+	dialHost, err := lease.AuthorizeTarget(header.GetTargetHost(), header.GetTargetPort())
+	if err != nil {
+		return err
+	}
+
+	targetAddr := net.JoinHostPort(dialHost, strconv.Itoa(int(header.GetTargetPort())))
 	timeout := time.Duration(header.GetTimeoutMs()) * time.Millisecond
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
-
-	// Tie stream lifetime to both the RPC context and daemon shutdown context (R2, R11)
-	streamCtx, streamCancel := context.WithCancel(stream.Context())
-	defer streamCancel()
-
-	if s.shutdownCtx != nil {
-		stopShutdownWatch := context.AfterFunc(s.shutdownCtx, streamCancel)
-		defer stopShutdownWatch()
-	}
-
-	lease, err := s.tokens.AcquireTunnel(p, header.GetTargetHost(), header.GetTargetPort(), streamCancel)
-	if err != nil {
-		if status.Code(err) == codes.ResourceExhausted && s.stats != nil {
-			s.stats.IncStreamsRejected()
-		}
-		return err
-	}
-	defer lease.Release()
 
 	dialCtx, dialCancel := context.WithTimeout(streamCtx, timeout)
 	dialer := net.Dialer{Control: s.activeDialControl()}
@@ -707,7 +759,11 @@ func newRESTMux(cfgMgr *configManager, stats *relayStats, transferFn func(string
 
 func runRESTServer(ctx context.Context, port string, cfgMgr *configManager, stats *relayStats) {
 	mux := newRESTMux(cfgMgr, stats, inspectWireGuardTransfer)
-	srv := &http.Server{Addr: ":" + port, Handler: mux}
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
 	go func() {
 		log.Printf("[WireRelay] REST API ready on :%s (/health, /stats)", port)
