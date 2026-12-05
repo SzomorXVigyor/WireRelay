@@ -1,6 +1,6 @@
 module SzomorXVigyor/WireRelay
 
-go 1.26.2
+go 1.26.11
 
 require google.golang.org/grpc v1.65.0
 
