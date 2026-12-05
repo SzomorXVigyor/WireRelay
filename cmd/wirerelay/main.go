@@ -37,19 +37,28 @@ type server struct {
 	streamSem   chan struct{}
 	cfgMgr      *configManager
 	stats       *relayStats
+	tokens      *TokenPolicyStore
+	authEnabled bool
 	transferFn  func(iface string) transferReport
 }
 
 func newRelayServer(shutdownCtx context.Context, iface string, maxStreams int, cfgMgr *configManager) *server {
-	return newRelayServerWithStats(shutdownCtx, iface, maxStreams, cfgMgr, newRelayStats(maxStreams))
+	return newRelayServerWithPolicies(shutdownCtx, iface, maxStreams, cfgMgr, newRelayStats(maxStreams), newTokenPolicyStore(maxStreams, -1), false)
 }
 
 func newRelayServerWithStats(shutdownCtx context.Context, iface string, maxStreams int, cfgMgr *configManager, stats *relayStats) *server {
+	return newRelayServerWithPolicies(shutdownCtx, iface, maxStreams, cfgMgr, stats, newTokenPolicyStore(maxStreams, -1), false)
+}
+
+func newRelayServerWithPolicies(shutdownCtx context.Context, iface string, maxStreams int, cfgMgr *configManager, stats *relayStats, tokens *TokenPolicyStore, authEnabled bool) *server {
 	if maxStreams < 1 {
 		maxStreams = defaultMaxConcurrentStreams
 	}
 	if stats == nil {
 		stats = newRelayStats(maxStreams)
+	}
+	if tokens == nil {
+		tokens = newTokenPolicyStore(maxStreams, -1)
 	}
 	return &server{
 		iface:       iface,
@@ -57,8 +66,42 @@ func newRelayServerWithStats(shutdownCtx context.Context, iface string, maxStrea
 		streamSem:   make(chan struct{}, maxStreams),
 		cfgMgr:      cfgMgr,
 		stats:       stats,
+		tokens:      tokens,
+		authEnabled: authEnabled,
 		transferFn:  inspectWireGuardTransfer,
 	}
+}
+
+func (s *server) resolvePrincipal(ctx context.Context) (Principal, error) {
+	if p, ok := principalFromContext(ctx); ok {
+		return p, nil
+	}
+	if !s.authEnabled {
+		return Principal{IsAdmin: true, TokenID: "admin"}, nil
+	}
+	return Principal{}, status.Error(codes.Unauthenticated, "missing authentication principal")
+}
+
+func (s *server) requireAdmin(ctx context.Context) error {
+	p, err := s.resolvePrincipal(ctx)
+	if err != nil {
+		return err
+	}
+	if !p.IsAdmin {
+		return status.Error(codes.PermissionDenied, "admin token required")
+	}
+	return nil
+}
+
+func (s *server) activeDialControl() func(network, address string, c syscall.RawConn) error {
+	if s.cfgMgr == nil || !s.cfgMgr.IsConfigured() {
+		return nil
+	}
+	iface := s.cfgMgr.ActiveInterface()
+	if iface == "" {
+		iface = s.iface
+	}
+	return bindToInterfaceControl(iface)
 }
 
 func main() {
@@ -156,6 +199,9 @@ func isTruthy(v string) bool {
 // --- gRPC API Handlers ---
 
 func (s *server) Configure(ctx context.Context, req *pb.ConfigureRequest) (*pb.ConfigureResponse, error) {
+	if err := s.requireAdmin(ctx); err != nil {
+		return nil, err
+	}
 	if s.cfgMgr == nil {
 		return nil, status.Error(codes.FailedPrecondition, "config manager is not enabled")
 	}
@@ -182,7 +228,47 @@ func (s *server) Configure(ctx context.Context, req *pb.ConfigureRequest) (*pb.C
 	}, nil
 }
 
+func (s *server) SyncTokenPolicies(ctx context.Context, req *pb.SyncTokenPoliciesRequest) (*pb.SyncTokenPoliciesResponse, error) {
+	if err := s.requireAdmin(ctx); err != nil {
+		return nil, err
+	}
+	active, terminated, err := s.tokens.Sync(req.GetPolicies())
+	if err != nil {
+		return nil, err
+	}
+	return &pb.SyncTokenPoliciesResponse{
+		ActivePolicies:    active,
+		StreamsTerminated: terminated,
+	}, nil
+}
+
+func (s *server) UpsertTokenPolicy(ctx context.Context, req *pb.UpsertTokenPolicyRequest) (*pb.UpsertTokenPolicyResponse, error) {
+	if err := s.requireAdmin(ctx); err != nil {
+		return nil, err
+	}
+	terminated, err := s.tokens.Upsert(req.GetPolicy())
+	if err != nil {
+		return nil, err
+	}
+	return &pb.UpsertTokenPolicyResponse{
+		StreamsTerminated: terminated,
+	}, nil
+}
+
+func (s *server) DeleteTokenPolicy(ctx context.Context, req *pb.DeleteTokenPolicyRequest) (*pb.DeleteTokenPolicyResponse, error) {
+	if err := s.requireAdmin(ctx); err != nil {
+		return nil, err
+	}
+	terminated := s.tokens.Delete(req.GetTokenId())
+	return &pb.DeleteTokenPolicyResponse{
+		StreamsTerminated: terminated,
+	}, nil
+}
+
 func (s *server) GetHealth(ctx context.Context, req *pb.HealthRequest) (*pb.HealthResponse, error) {
+	if err := s.requireAdmin(ctx); err != nil {
+		return nil, err
+	}
 	targetIface := req.GetInterface()
 	if targetIface == "" {
 		if s.cfgMgr != nil {
@@ -209,6 +295,9 @@ func (s *server) GetHealth(ctx context.Context, req *pb.HealthRequest) (*pb.Heal
 }
 
 func (s *server) GetStats(ctx context.Context, req *pb.StatsRequest) (*pb.StatsResponse, error) {
+	if err := s.requireAdmin(ctx); err != nil {
+		return nil, err
+	}
 	targetIface := req.GetInterface()
 	if targetIface == "" {
 		if s.cfgMgr != nil {
@@ -231,6 +320,7 @@ func (s *server) GetStats(ctx context.Context, req *pb.StatsRequest) (*pb.StatsR
 		Peers:        rep.peers,
 		Timestamp:    time.Now().Unix(),
 		ErrorMessage: rep.errorMessage,
+		TokenStats:   s.tokens.SnapshotStats(),
 	}
 	if s.stats != nil {
 		resp.UptimeSeconds = s.stats.UptimeSeconds()
@@ -243,8 +333,15 @@ func (s *server) GetStats(ctx context.Context, req *pb.StatsRequest) (*pb.StatsR
 }
 
 func (s *server) PingTarget(ctx context.Context, req *pb.PingRequest) (*pb.PingResponse, error) {
+	p, err := s.resolvePrincipal(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if req.GetTargetHost() == "" {
 		return nil, status.Error(codes.InvalidArgument, "target_host is required")
+	}
+	if err := s.tokens.AuthorizePing(p, req.GetTargetHost(), req.GetTargetPort()); err != nil {
+		return nil, err
 	}
 
 	timeout := time.Duration(req.GetTimeoutMs()) * time.Millisecond
@@ -258,7 +355,7 @@ func (s *server) PingTarget(ctx context.Context, req *pb.PingRequest) (*pb.PingR
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var dialer net.Dialer
+	dialer := net.Dialer{Control: s.activeDialControl()}
 	conn, err := dialer.DialContext(dialCtx, "tcp", addr)
 	if err != nil {
 		return &pb.PingResponse{
@@ -276,6 +373,11 @@ func (s *server) PingTarget(ctx context.Context, req *pb.PingRequest) (*pb.PingR
 }
 
 func (s *server) TunnelStream(stream pb.WireRelayService_TunnelStreamServer) error {
+	p, err := s.resolvePrincipal(stream.Context())
+	if err != nil {
+		return err
+	}
+
 	// Enforce concurrent tunnel limit (R4)
 	select {
 	case s.streamSem <- struct{}{}:
@@ -323,13 +425,21 @@ func (s *server) TunnelStream(stream pb.WireRelayService_TunnelStreamServer) err
 		defer stopShutdownWatch()
 	}
 
+	lease, err := s.tokens.AcquireTunnel(p, header.GetTargetHost(), header.GetTargetPort(), streamCancel)
+	if err != nil {
+		if status.Code(err) == codes.ResourceExhausted && s.stats != nil {
+			s.stats.IncStreamsRejected()
+		}
+		return err
+	}
+	defer lease.Release()
+
 	dialCtx, dialCancel := context.WithTimeout(streamCtx, timeout)
+	dialer := net.Dialer{Control: s.activeDialControl()}
 	var targetConn net.Conn
 	if header.GetProtocol() == pb.TransportProtocol_TRANSPORT_PROTOCOL_UDP {
-		var dialer net.Dialer
 		targetConn, err = dialer.DialContext(dialCtx, "udp", targetAddr)
 	} else {
-		var dialer net.Dialer
 		targetConn, err = dialer.DialContext(dialCtx, "tcp", targetAddr)
 	}
 	dialCancel()
@@ -389,9 +499,13 @@ func (s *server) TunnelStream(stream pb.WireRelayService_TunnelStreamServer) err
 			}
 			payload := frame.GetPayload()
 			if len(payload) > 0 {
+				if err := lease.WaitBandwidth(streamCtx, len(payload)); err != nil {
+					return
+				}
 				if _, err := targetConn.Write(payload); err != nil {
 					return
 				}
+				lease.RecordTx(len(payload))
 			}
 		}
 	}()
@@ -404,6 +518,10 @@ func (s *server) TunnelStream(stream pb.WireRelayService_TunnelStreamServer) err
 		for {
 			n, err := targetConn.Read(buf)
 			if n > 0 {
+				if werr := lease.WaitBandwidth(streamCtx, n); werr != nil {
+					return
+				}
+				lease.RecordRx(n)
 				// Copy slice before passing to stream.Send so buffer reuse is safe.
 				out := make([]byte, n)
 				copy(out, buf[:n])
@@ -452,6 +570,7 @@ func runGRPCServer(ctx context.Context, port, iface, authToken string, maxStream
 		log.Fatalf("[WireRelay] Failed to bind gRPC port :%s: %v", port, err)
 	}
 
+	tokens := newTokenPolicyStore(maxStreams, -1)
 	opts := []grpc.ServerOption{
 		grpc.MaxConcurrentStreams(uint32(maxStreams)),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
@@ -462,16 +581,12 @@ func runGRPCServer(ctx context.Context, port, iface, authToken string, maxStream
 			MinTime:             10 * time.Second,
 			PermitWithoutStream: true,
 		}),
-	}
-	if authToken != "" {
-		opts = append(opts,
-			grpc.UnaryInterceptor(unaryAuthInterceptor(authToken)),
-			grpc.StreamInterceptor(streamAuthInterceptor(authToken)),
-		)
+		grpc.UnaryInterceptor(unaryAuthInterceptor(authToken, tokens)),
+		grpc.StreamInterceptor(streamAuthInterceptor(authToken, tokens)),
 	}
 
 	s := grpc.NewServer(opts...)
-	pb.RegisterWireRelayServiceServer(s, newRelayServerWithStats(ctx, iface, maxStreams, cfgMgr, stats))
+	pb.RegisterWireRelayServiceServer(s, newRelayServerWithPolicies(ctx, iface, maxStreams, cfgMgr, stats, tokens, authToken != ""))
 
 	log.Printf("[WireRelay] gRPC service ready on :%s", port)
 

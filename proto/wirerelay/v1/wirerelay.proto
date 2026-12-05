@@ -21,6 +21,63 @@ service WireRelayService {
 
   // GetStats returns WireGuard traffic counters and relay stream runtime statistics.
   rpc GetStats (StatsRequest) returns (StatsResponse);
+
+  // SyncTokenPolicies replaces the active set of scoped data-plane token policies atomically.
+  // Admin token only. Terminates active streams whose token was removed or target is no longer allowed.
+  rpc SyncTokenPolicies (SyncTokenPoliciesRequest) returns (SyncTokenPoliciesResponse);
+
+  // UpsertTokenPolicy adds or updates a single scoped token policy without restarting WireRelay.
+  // Admin token only. Terminates active streams for this token whose target is no longer allowed.
+  rpc UpsertTokenPolicy (UpsertTokenPolicyRequest) returns (UpsertTokenPolicyResponse);
+
+  // DeleteTokenPolicy revokes a scoped token policy and immediately terminates its active streams.
+  // Admin token only.
+  rpc DeleteTokenPolicy (DeleteTokenPolicyRequest) returns (DeleteTokenPolicyResponse);
+}
+
+message TokenPolicy {
+  string token_id = 1;                // Stable ID (e.g. "site-data" or portal UUID)
+  string token_hash = 2;              // Lowercase hex SHA-256 of the raw bearer token
+  repeated string allowed_cidrs = 3;  // Literal IP/CIDR allowlist (non-empty required for scoped tokens)
+  repeated uint32 denied_ports = 4;   // Blocked destination ports (e.g. 80, 8291)
+  uint32 max_concurrent_streams = 5;  // Per-token stream cap (0 uses default)
+  uint64 max_bps = 6;                 // Optional per-token bandwidth cap in bytes/sec (0 = unlimited)
+  bool allow_ping = 7;                // Allow PingTarget RPC
+  bool allow_tunnel = 8;              // Allow TunnelStream RPC
+  bool is_reserved_pool = 9;          // True for site operator token (can use reserved stream headroom)
+}
+
+message SyncTokenPoliciesRequest {
+  repeated TokenPolicy policies = 1;
+}
+
+message SyncTokenPoliciesResponse {
+  uint32 active_policies = 1;
+  uint32 streams_terminated = 2;
+}
+
+message UpsertTokenPolicyRequest {
+  TokenPolicy policy = 1;
+}
+
+message UpsertTokenPolicyResponse {
+  uint32 streams_terminated = 1;
+}
+
+message DeleteTokenPolicyRequest {
+  string token_id = 1;
+}
+
+message DeleteTokenPolicyResponse {
+  uint32 streams_terminated = 1;
+}
+
+message TokenTransferStats {
+  string token_id = 1;
+  uint64 rx_bytes = 2;
+  uint64 tx_bytes = 3;
+  uint32 active_streams = 4;
+  uint64 denied_dials_total = 5;
 }
 
 message StatsRequest {
@@ -45,6 +102,7 @@ message StatsResponse {
   repeated PeerTransferStats peers = 9;
   int64 timestamp = 10;
   string error_message = 11;         // Non-empty if WireGuard transfer inspection failed
+  repeated TokenTransferStats token_stats = 12;
 }
 
 message ConfigureRequest {

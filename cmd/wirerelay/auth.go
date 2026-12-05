@@ -30,34 +30,53 @@ func extractToken(ctx context.Context) string {
 	return ""
 }
 
-func validateToken(ctx context.Context, expected string) error {
-	if expected == "" {
-		return nil
+func authenticatePrincipal(ctx context.Context, adminToken string, store *TokenPolicyStore) (Principal, error) {
+	if adminToken == "" {
+		return Principal{IsAdmin: true, TokenID: "admin"}, nil
 	}
 	provided := extractToken(ctx)
 	if provided == "" {
-		return status.Error(codes.Unauthenticated, "missing authentication token")
+		return Principal{}, status.Error(codes.Unauthenticated, "missing authentication token")
 	}
-	if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
-		return status.Error(codes.Unauthenticated, "invalid authentication token")
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(adminToken)) == 1 {
+		return Principal{IsAdmin: true, TokenID: "admin"}, nil
 	}
-	return nil
+	if store != nil {
+		if p, ok := store.LookupByRawToken(provided); ok {
+			return p, nil
+		}
+	}
+	return Principal{}, status.Error(codes.Unauthenticated, "invalid authentication token")
 }
 
-func unaryAuthInterceptor(expectedToken string) grpc.UnaryServerInterceptor {
+type principalServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *principalServerStream) Context() context.Context {
+	return s.ctx
+}
+
+func unaryAuthInterceptor(adminToken string, store *TokenPolicyStore) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if err := validateToken(ctx, expectedToken); err != nil {
+		p, err := authenticatePrincipal(ctx, adminToken, store)
+		if err != nil {
 			return nil, err
 		}
-		return handler(ctx, req)
+		return handler(contextWithPrincipal(ctx, p), req)
 	}
 }
 
-func streamAuthInterceptor(expectedToken string) grpc.StreamServerInterceptor {
+func streamAuthInterceptor(adminToken string, store *TokenPolicyStore) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if err := validateToken(ss.Context(), expectedToken); err != nil {
+		p, err := authenticatePrincipal(ss.Context(), adminToken, store)
+		if err != nil {
 			return err
 		}
-		return handler(srv, ss)
+		return handler(srv, &principalServerStream{
+			ServerStream: ss,
+			ctx:          contextWithPrincipal(ss.Context(), p),
+		})
 	}
 }

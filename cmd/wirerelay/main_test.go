@@ -127,10 +127,10 @@ func TestTunnelStreamTargetCloseAndAuth(t *testing.T) {
 	defer shutdownCancel()
 
 	gs := grpc.NewServer(
-		grpc.UnaryInterceptor(unaryAuthInterceptor(token)),
-		grpc.StreamInterceptor(streamAuthInterceptor(token)),
+		grpc.UnaryInterceptor(unaryAuthInterceptor(token, nil)),
+		grpc.StreamInterceptor(streamAuthInterceptor(token, nil)),
 	)
-	pb.RegisterWireRelayServiceServer(gs, newRelayServer(shutdownCtx, "wg0", 4, nil))
+	pb.RegisterWireRelayServiceServer(gs, newRelayServerWithPolicies(shutdownCtx, "wg0", 4, nil, nil, nil, true))
 	go func() { _ = gs.Serve(grpcLn) }()
 	defer gs.Stop()
 

@@ -94,8 +94,8 @@ func TestGetStatsGRPC(t *testing.T) {
 	}
 
 	gs := grpc.NewServer(
-		grpc.UnaryInterceptor(unaryAuthInterceptor(token)),
-		grpc.StreamInterceptor(streamAuthInterceptor(token)),
+		grpc.UnaryInterceptor(unaryAuthInterceptor(token, nil)),
+		grpc.StreamInterceptor(streamAuthInterceptor(token, nil)),
 	)
 	pb.RegisterWireRelayServiceServer(gs, srv)
 	go func() { _ = gs.Serve(grpcLn) }()

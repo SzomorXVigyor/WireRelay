@@ -128,8 +128,8 @@ AllowedIPs = 192.168.1.0/24
 		var opts []grpc.ServerOption
 		if authToken != "" {
 			opts = append(opts,
-				grpc.UnaryInterceptor(unaryAuthInterceptor(authToken)),
-				grpc.StreamInterceptor(streamAuthInterceptor(authToken)),
+				grpc.UnaryInterceptor(unaryAuthInterceptor(authToken, nil)),
+				grpc.StreamInterceptor(streamAuthInterceptor(authToken, nil)),
 			)
 		}
 		gs := grpc.NewServer(opts...)
